@@ -59,7 +59,7 @@ CASE_COLORS = {1: "#22D3EE", 2: "#FBBF24", 3: "#F472B6"}
 DEFAULTS = {
     "F_CO2": 120.0, "ratio13": 3.0, "ratio2": 3.1,
     "T1": 220.0, "P1": 15.0, "T2": 220.0, "P2": 50.0,
-    "purga": 10.0, "eos": "PR", "show_vals": True, "show_conv": True,
+    "purga": 10.0, "eos": "PR", "show_vals": True, "show_flows": True, "show_conv": True,
     "npts": 6, "model_id": MODEL_ID,
     "rng_F": (60.0, 180.0), "rng_ratio": (2.5, 3.5),
     "rng_purga": (2.0, 40.0), "rng_P2": (30.0, 80.0),
@@ -542,90 +542,265 @@ def _valores_frontera(res: dict) -> dict:
             "RECIRCULACIÓN": f"{res['F_rec']:,.1f} kmol/h"}
 
 
-def _info_nodo(caso: int, nodo: dict, res: dict) -> tuple[str, str]:
-    """(subtítulo bajo el símbolo, texto del tooltip) con T, P, flujo y conversión del equipo."""
-    if not res or not res.get("ok") or nodo["class"] == "PETriangleSeparator":
-        return "", ""
-    bid = EQUIV_JSON_A_BIOSTEAM.get(caso, {}).get(nodo["label"], nodo["label"].replace("-", "_"))
-    df = res["streams"]
-    sal = df[df["Origen"] == bid]
-    sub, tip = "", f"ID BioSTEAM: {bid}"
-    if not sal.empty:
-        s = sal.iloc[0]
-        tip += (f"<br>Salida: {s['Corriente']}<br>T = {s['T (°C)']:.1f} °C · P = {s['P (bar)']:.1f} bar"
-                f"<br>Flujo = {s['Flujo (kmol/h)']:,.1f} kmol/h ({s['Flujo (kg/h)']:,.0f} kg/h)")
-        sub = f"{s['T (°C)']:.0f} °C · {s['P (bar)']:.0f} bar"
-    if bid == "ERV_100":
-        sub, tip = f"X CO2 = {res['X1']:.1f} %", tip + f"<br><b>Conversión CO2 = {res['X1']:.2f} %</b>"
-    elif bid == "ERV_101" and res.get("X2") is not None:
-        sub, tip = f"X CO2 = {res['X2']:.1f} %", tip + f"<br><b>Conversión CO2 = {res['X2']:.2f} %</b>"
-    return sub, tip
+# ---------- Diagrama de proceso (SVG) ----------
+TAM = {"PEAxialCompressor": (64, 50), "PEHeatExchangerBlock": (44, 44), "PETankEquipmentBlock": (36, 76),
+       "PEPlateTowerBlock": (40, 118), "PEGateValveBlock": (40, 28), "PETriangleSeparator": (40, 44)}
+
+# Disposición manual (el JSON de Lucidchart no exporta coordenadas). Claves = etiquetas normalizadas del JSON.
+#  pos: centro de cada equipo · ids: nodo sin rótulo -> ID BioSTEAM · route: estilo de cada conexión
+#  out: salida de frontera -> (dirección, distancia) · extra: conexiones que faltan en el JSON
+DIAGRAMA = {
+    1: dict(W=1300, H=520, lab={},
+            pos={"MEZCLA-1": (215, 300), "K-100": (380, 325), "E-100": (520, 285), "ERV-100": (650, 310),
+                 "E-101": (795, 240), "V-100": (915, 255), "T-100": (1075, 295), "DIVISOR-1": (655, 125)},
+            ids={"MEZCLA-1": "MIX_100", "DIVISOR-1": "S_100"},
+            route={("DIVISOR-1", "MEZCLA-1"): "back", ("V-100", "DIVISOR-1"): "vh"},
+            out={"Purga": ("up", 55), "Metanol": ("right", -45), "Agua": ("right", 45)}, extra=[], drop=[]),
+    2: dict(W=1560, H=600, lab={"DIVISOR-1": "top"},
+            pos={"MEZCLA-1": (200, 300), "K-100": (320, 325), "MEZCLA-2": (430, 300), "E-100": (560, 285),
+                 "ERV-100": (690, 310), "E-101": (820, 240), "V-100": (950, 255), "DIVISOR-1": (950, 100),
+                 "MEZCLA-3": (1060, 440), "T-100": (1190, 440), "T-101": (1340, 440)},
+            ids={"MEZCLA-1": "MIX_100", "MEZCLA-2": "MIX_101", "MEZCLA-3": "MIX_102", "DIVISOR-1": "TEE_100"},
+            route={("V-100", "DIVISOR-1"): "vv", ("DIVISOR-1", "MEZCLA-2"): "bktop",
+                   ("DIVISOR-1", "MEZCLA-3"): "hv", ("V-100", "MEZCLA-3"): "vh"},
+            out={"Comp-Lig": ("up", 40), "Metanol": ("right", -45), "Agua": ("right", 45)}, extra=[], drop=[]),
+    3: dict(W=1850, H=780, lab={"MEZCLA-3": "bl"},
+            pos={"MEZCLA-1": (200, 330), "K-100": (320, 355), "E-100": (400, 315), "ERV-100": (520, 340),
+                 "E-101": (640, 270), "V-100": (760, 285), "K-102": (900, 120), "E-101P": (1020, 120),
+                 "ERV-101": (1140, 125), "E-102": (1270, 60), "E-103": (1270, 200), "V-101": (1400, 60),
+                 "V-102": (1560, 200), "MEZCLA-2": (1690, 130), "VLV-100": (900, 520), "VLV-101": (1400, 330),
+                 "VLV-102": (1560, 700), "MEZCLA-3": (1100, 520), "T-100": (1230, 520), "T-101": (1350, 520)},
+            ids={"MEZCLA-1": "MIX_100", "MEZCLA-2": "MIX_102", "MEZCLA-3": "MIX_101"},
+            route={("V-100", "K-102"): "vh", ("V-100", "VLV-100"): "vh", ("V-101", "VLV-101"): "vv",
+                   ("V-102", "VLV-102"): "vv", ("VLV-101", "MEZCLA-3"): "bktop", ("VLV-102", "MEZCLA-3"): "bkbot"},
+            out={"Purga": ("right", 0), "Comp-Lig": ("up", 35), "Metanol": ("right", -45), "Agua": ("right", 45)},
+            extra=[("VLV-101", "MEZCLA-3", "")], drop=[("VLV-101", "Salida")]),
+}
+COL_ARROW = {"gris": "#8B98A9", "cian": "#22D3EE", "magenta": "#F472B6", "ambar": "#FBBF24"}
 
 
-def fig_pfd(pfd: dict, titulo: str, caso: int | None = None, res: dict | None = None,
-            valores: bool = True) -> go.Figure:
-    """PFD interactivo construido desde el JSON, con los valores simulados sobre equipos y corrientes."""
-    pos = _posiciones(pfd)
-    vf = _valores_frontera(res) if (valores and res) else {}
-    fig, ann, shapes = go.Figure(), [], []
-    nm = {k: v["label"] for k, v in pfd["nodes"].items()}
+def _simbolo(cls: str, x: float, y: float, col: str) -> str:
+    s = f'stroke="{col}" stroke-width="2.2" fill="#161B22" stroke-linejoin="round"'
+    if cls == "PEAxialCompressor":
+        return f'<polygon points="{x-32},{y-25} {x+32},{y-11} {x+32},{y+11} {x-32},{y+25}" {s}/>'
+    if cls == "PEHeatExchangerBlock":
+        z = f"{x-13},{y+4} {x-7},{y-7} {x},{y+7} {x+7},{y-7} {x+13},{y+4}"
+        return f'<circle cx="{x}" cy="{y}" r="22" {s}/><polyline points="{z}" fill="none" stroke="{col}" stroke-width="2"/>'
+    if cls == "PETankEquipmentBlock":
+        return f'<rect x="{x-18}" y="{y-38}" width="36" height="76" rx="18" {s}/>'
+    if cls == "PEPlateTowerBlock":
+        trays = "".join(f'<line x1="{x-20}" y1="{y-40+k*20}" x2="{x+(8 if k % 2 else -8)}" y2="{y-40+k*20}" '
+                        f'stroke="{col}" stroke-width="1.6"/>' for k in range(5))
+        return f'<rect x="{x-20}" y="{y-59}" width="40" height="118" rx="10" {s}/>{trays}'
+    if cls == "PEGateValveBlock":
+        return (f'<polygon points="{x-20},{y-14} {x},{y} {x-20},{y+14}" {s}/>'
+                f'<polygon points="{x+20},{y-14} {x},{y} {x+20},{y+14}" {s}/>')
+    return f'<polygon points="{x-18},{y-22} {x-18},{y+22} {x+22},{y}" {s}/>'
 
-    def flecha(x0, y0, x1, y1, color):
-        ann.append(dict(x=x1, y=y1, ax=x0, ay=y0, xref="x", yref="y", axref="x", ayref="y", showarrow=True,
-                        arrowhead=3, arrowsize=1.2, arrowwidth=1.8, arrowcolor=color, text=""))
 
-    def etiqueta(x, y, lab, color, dy=0.18):
-        val = vf.get(lab.strip().upper(), "")
-        txt = f"<i>{lab}</i>" + (f"<br>{val}" if val else "")
-        ann.append(dict(x=x, y=y + dy, text=txt, showarrow=False, font=dict(size=11, color=color), align="center",
-                        bgcolor="rgba(14,17,23,0.75)"))
+def _puertos(cls: str, x: float, y: float) -> dict:
+    w, h = TAM.get(cls, (40, 40))
+    return {"C": (x, y), "L": (x - w / 2, y), "R": (x + w / 2, y), "T": (x, y - h / 2), "B": (x, y + h / 2)}
 
-    for a_, b_, lab in pfd["edges"]:
-        (xa, ya), (xb, yb) = pos[a_], pos[b_]
-        if xb < xa:   # reciclo (retorno): curva por encima
-            mx, my = (xa + xb) / 2, max(ya, yb) + 1.1
-            shapes.append(dict(type="path", path=f"M {xa},{ya} Q {mx},{my} {xb},{yb}",
-                               line=dict(color="#FBBF24", width=2, dash="dot")))
-            t = 0.9
-            px = (1 - t) ** 2 * xa + 2 * (1 - t) * t * mx + t ** 2 * xb
-            py = (1 - t) ** 2 * ya + 2 * (1 - t) * t * my + t ** 2 * yb
-            flecha(px, py, xb, yb + 0.05, "#FBBF24")
-            if lab:
-                etiqueta(0.25 * xa + 0.5 * mx + 0.25 * xb, 0.25 * ya + 0.5 * my + 0.25 * yb, lab, "#FBBF24", 0.12)
-        else:
-            dx, dy = xb - xa, yb - ya
-            L = max((dx ** 2 + dy ** 2) ** 0.5, 1e-6)
-            flecha(xa + 0.3 * dx / L, ya + 0.3 * dy / L, xb - 0.3 * dx / L, yb - 0.3 * dy / L, "#8B98A9")
-            if lab:
-                etiqueta((xa + xb) / 2, (ya + yb) / 2, lab, "#FBBF24")
-    for n, lab in pfd["inlets"]:
-        x, y = pos[n]
-        flecha(x - 1.1, y + 0.3, x - 0.3, y + 0.05, "#22D3EE")
-        etiqueta(x - 1.1, y + 0.3, lab, "#22D3EE", 0.22)
-    for k, (n, lab) in enumerate(pfd["outlets"]):
-        x, y = pos[n]
-        yy = y - 0.5 + (k % 3 - 1) * 0.55
-        flecha(x + 0.3, y - 0.05, x + 1.1, yy, "#F472B6")
-        etiqueta(x + 1.1, yy, lab, "#F472B6", -0.28)
-    for cls, (tipo, simb, col) in CLASES.items():
-        ns = [n for n in pfd["nodes"].values() if n["class"] == cls]
-        if not ns:
+
+def _ruta(style: str, a: dict, b: dict) -> list:
+    """Polilínea ortogonal entre los puertos de dos equipos."""
+    if style == "hvh":
+        S, E = a["R"], b["L"]
+        if abs(S[1] - E[1]) < 2:
+            return [S, E]
+        xm = (S[0] + E[0]) / 2
+        return [S, (xm, S[1]), (xm, E[1]), E]
+    if style == "vh":
+        S = a["T"] if b["C"][1] < a["C"][1] else a["B"]
+        E = b["L"] if b["C"][0] > a["C"][0] else b["R"]
+        return [S, (S[0], E[1]), E]
+    if style == "hv":
+        S = a["R"] if b["C"][0] > a["C"][0] else a["L"]
+        E = b["T"] if b["C"][1] > a["C"][1] else b["B"]
+        return [S, (E[0], S[1]), E]
+    if style == "vv":
+        abajo = b["C"][1] > a["C"][1]
+        S, E = (a["B"], b["T"]) if abajo else (a["T"], b["B"])
+        if abs(S[0] - E[0]) < 2:
+            return [S, E]
+        ym = (S[1] + E[1]) / 2
+        return [S, (S[0], ym), (E[0], ym), E]
+    if style == "back":
+        S, E = a["L"], b["L"]
+        xo = E[0] - 40
+        return [S, (xo, S[1]), (xo, E[1]), E]
+    if style == "bktop":
+        S, E = a["L"], b["T"]
+        return [S, (E[0], S[1]), E]
+    if style == "bkbot":
+        S, E = a["L"], b["B"]
+        return [S, (E[0], S[1]), E]
+    return [a["R"], b["L"]]
+
+
+def _stream_entre(df: pd.DataFrame, ba: str, bb: str):
+    """Corriente simulada entre dos equipos (admite pasar por válvula o divisor intermedio)."""
+    cand = df[df["Origen"] == ba]
+    directa = cand[cand["Destino"] == bb]
+    if not directa.empty:
+        return directa.iloc[0]
+    for _, s in cand.iterrows():
+        if str(s["Destino"]).startswith(("VLV", "SPL")):
+            nxt = df[(df["Origen"] == s["Destino"]) & (df["Destino"] == bb)]
+            if not nxt.empty:
+                return nxt.iloc[0]
+    return None
+
+
+def _esc(t: str) -> str:
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _texto(x, y, lineas: list, anchor="middle") -> str:
+    """Bloque de texto multilínea: lineas = [(texto, color, tamaño, negrita)]."""
+    out, yy = [], y
+    for t, col, sz, bold in lineas:
+        out.append(f'<text x="{x:.0f}" y="{yy:.0f}" text-anchor="{anchor}" fill="{col}" font-size="{sz}" '
+                   f'font-weight="{700 if bold else 400}" font-family="Inter,Segoe UI,Arial,sans-serif">{_esc(t)}</text>')
+        yy += sz + 3
+    return "".join(out)
+
+
+def svg_pfd(pfd: dict, caso: int, res: dict | None, valores: bool = True, flujos_corrientes: bool = True) -> tuple[str, int, int]:
+    """Diagrama de proceso en SVG con la estructura del JSON y los valores simulados. Devuelve (svg, W, H)."""
+    L = DIAGRAMA[caso]
+    W, H = L["W"], L["H"]
+    pos = dict(L["pos"])
+    nodes = pfd["nodes"]
+    pa = _posiciones(pfd)                                 # respaldo si el JSON trae etiquetas nuevas
+    for nid, n in nodes.items():
+        if n["label"] not in pos:
+            pos[n["label"]] = (60 + pa[nid][0] * 70, 120 + (pa[nid][1] + 2) * 80)
+    ok = bool(valores and res and res.get("ok"))
+    df = res["streams"] if ok else None
+    vf = _valores_frontera(res) if ok else {}
+    equiv = EQUIV_JSON_A_BIOSTEAM.get(caso, {})
+
+    def bid(label):  # ID BioSTEAM
+        return L["ids"].get(label) or equiv.get(label, label.replace("-", "_"))
+
+    box = {n["label"]: _puertos(n["class"], *pos[n["label"]]) for n in nodes.values()}
+    nm = {k: v["label"] for k, v in nodes.items()}
+    g = [f'<defs>' + "".join(
+        f'<marker id="a_{k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" '
+        f'orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="{c}"/></marker>'
+        for k, c in COL_ARROW.items()) +
+        '<pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">'
+        '<path d="M30 0H0V30" fill="none" stroke="#1A2230" stroke-width="1"/></pattern></defs>',
+        f'<rect width="{W}" height="{H}" fill="#0E1117"/><rect width="{W}" height="{H}" fill="url(#grid)"/>']
+
+    def linea(pts, color):
+        p = " ".join(f"{x:.0f},{y:.0f}" for x, y in pts)
+        g.append(f'<polyline points="{p}" fill="none" stroke="{COL_ARROW[color]}" stroke-width="2" '
+                 f'stroke-linejoin="round" marker-end="url(#a_{color})"/>')
+
+    def segmento_largo(pts):
+        mejor = max(zip(pts[:-1], pts[1:]), key=lambda s: abs(s[0][0] - s[1][0]) + abs(s[0][1] - s[1][1]))
+        return (mejor[0][0] + mejor[1][0]) / 2, (mejor[0][1] + mejor[1][1]) / 2, abs(mejor[0][0] - mejor[1][0]) + abs(mejor[0][1] - mejor[1][1])
+
+    # --- conexiones internas
+    conex = [(nm[a], nm[b], lab) for a, b, lab in pfd["edges"]] + list(L["extra"])
+    for a, b, lab in conex:
+        if a not in box or b not in box:
             continue
-        info = [(_info_nodo(caso, n, res) if (valores and res and caso) else ("", "")) for n in ns]
-        fig.add_trace(go.Scatter(
-            x=[pos[n["id"]][0] for n in ns], y=[pos[n["id"]][1] for n in ns], mode="markers+text",
-            text=[f"<b>{n['label']}</b>" + (f"<br><span style='font-size:10px'>{i[0]}</span>" if i[0] else "")
-                  for n, i in zip(ns, info)],
-            hovertext=[f"<b>{n['label']}</b> · {tipo}" + (f"<br>{i[1]}" if i[1] else "") for n, i in zip(ns, info)],
-            hoverinfo="text", textposition="bottom center", name=tipo,
-            marker=dict(symbol=simb, size=34, color=col, line=dict(width=2, color="#0E1117"))))
-    xs = [p[0] for p in pos.values()]
-    fig.update_layout(template="plotly_dark", height=640, title=titulo, annotations=ann, shapes=shapes,
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      xaxis=dict(visible=False, range=[min(xs) - 1.8, max(xs) + 2.0]),
-                      yaxis=dict(visible=False), margin=dict(l=10, r=10, t=50, b=10),
-                      legend=dict(orientation="h", y=-0.02))
-    return fig
+        estilo = L["route"].get((a, b))
+        if estilo is None:
+            ax, bx = box[a]["C"][0], box[b]["C"][0]
+            estilo = "hvh" if bx > ax + 10 else ("vv" if abs(bx - ax) <= 10 else "back")
+        pts = _ruta(estilo, box[a], box[b])
+        linea(pts, "ambar" if (estilo in ("back", "bktop") or lab) else "gris")
+        txt = []
+        if lab:
+            txt.append((lab, "#FBBF24", 12, True))
+        if ok and flujos_corrientes and segmento_largo(pts)[2] >= 95:
+            s = _stream_entre(df, bid(a), bid(b))
+            if s is not None:
+                txt.append((f"{s['Flujo (kmol/h)']:,.1f} kmol/h", "#7DD3FC", 11, False))
+        if txt:
+            mx, my, _ = segmento_largo(pts)
+            horiz = abs(pts[-1][0] - pts[0][0]) >= abs(pts[-1][1] - pts[0][1])
+            g.append(_texto(mx + (0 if horiz else 8), my - 8 * len(txt) if horiz else my, txt,
+                            "middle" if horiz else "start"))
+
+    # --- entradas de frontera
+    por_nodo = defaultdict(list)
+    for n, lab in pfd["inlets"]:
+        por_nodo[nm[n]].append(lab)
+    for nodo, labs in por_nodo.items():
+        b = box[nodo]
+        for i, lab in enumerate(labs):
+            dy = (i - (len(labs) - 1) / 2) * 34
+            y = b["L"][1] + dy
+            x0 = b["L"][0] - 150
+            g.append(f'<line x1="{x0}" y1="{y-9}" x2="{x0}" y2="{y+9}" stroke="#22D3EE" stroke-width="2.5"/>')
+            linea([(x0, y), (b["L"][0] - 3, y)], "cian")
+            tx = [(lab, "#22D3EE", 12, True)]
+            if lab.upper() in vf:
+                tx.append((vf[lab.upper()].replace("<b>", "").replace("</b>", ""), "#E6EDF3", 11, False))
+            g.append(_texto(x0 + 60, y - 6 - 14 * (len(tx) - 1), tx))
+
+    # --- salidas de frontera
+    cont = defaultdict(int)
+    for n, lab in pfd["outlets"]:
+        nodo = nm[n]
+        if (nodo, lab) in L["drop"]:
+            continue
+        b = box[nodo]
+        tipo, d = L["out"].get(lab, ("right", cont[nodo] * 40))
+        cont[nodo] += 1
+        if tipo == "up":
+            S = b["T"]
+            pts = [S, (S[0], S[1] - d), (S[0] + 95, S[1] - d)]
+        else:
+            S = (b["R"][0], b["R"][1] + d)
+            pts = [S, (S[0] + 100, S[1])]
+        if tipo == "right" and d != 0:   # sale por el lateral a otra altura: conector corto horizontal
+            pts = [(b["R"][0], b["R"][1] + d), (b["R"][0] + 100, b["R"][1] + d)]
+        linea(pts, "magenta")
+        tx = [(lab, "#F472B6", 12, True)]
+        if lab.upper() in vf:
+            tx.append((vf[lab.upper()].replace("<b>", "").replace("</b>", ""), "#E6EDF3", 11, False))
+        ex, ey = pts[-1]
+        g.append(_texto(pts[-2][0] + 8, ey - 8 - 14 * (len(tx) - 1), tx, "start"))
+
+    # --- equipos y sus etiquetas con T, P y caudales
+    for n in nodes.values():
+        lab, cls = n["label"], n["class"]
+        x, y = pos[lab]
+        col = CLASES.get(cls, ("", "", "#94A3B8"))[2]
+        sid = bid(lab)
+        nombre = sid.replace("_", "-") if cls == "PETriangleSeparator" else lab
+        tip = f"{nombre} · {CLASES.get(cls, ('Equipo',))[0]}"
+        lineas = [(nombre, "#E6EDF3", 13, True)]
+        if ok:
+            sal = df[df["Origen"] == sid]
+            if not sal.empty:
+                s = sal.iloc[0]
+                lineas.append((f"T {s['T (°C)']:.0f} °C · P {s['P (bar)']:.1f} bar", "#FBBF24", 11, False))
+                lineas.append((f"F {sal['Flujo (kmol/h)'].sum():,.1f} kmol/h", "#7DD3FC", 11, False))
+                tip += f" | T {s['T (°C)']:.1f} °C | P {s['P (bar)']:.2f} bar | F {sal['Flujo (kmol/h)'].sum():,.2f} kmol/h"
+            if sid == "ERV_100":
+                lineas.append((f"X CO2 = {res['X1']:.1f} %", "#34D399", 12, True))
+            elif sid == "ERV_101" and res.get("X2") is not None:
+                lineas.append((f"X CO2 = {res['X2']:.1f} %", "#34D399", 12, True))
+        w, h = TAM.get(cls, (40, 40))
+        g.append(f"<g><title>{_esc(tip)}</title>{_simbolo(cls, x, y, col)}</g>")
+        modo = L.get("lab", {}).get(lab, "below")
+        if modo == "top":
+            g.append(_texto(x, y - h / 2 - 8 - 14 * (len(lineas) - 1), lineas))
+        elif modo == "bl":
+            g.append(_texto(x - 14, y + h / 2 + 26, lineas, "end"))
+        else:
+            g.append(_texto(x, y + h / 2 + 16, lineas))
+    g.append(_texto(14, 24, [(f"{CASE_NAMES[caso]}", "#E6EDF3", 15, True)], "start"))
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="100%" '
+            f'style="background:#0E1117;border-radius:10px">' + "".join(g) + "</svg>"), W, H
 
 
 def tabla_equipos(pfd: dict, caso: int, res: dict) -> pd.DataFrame:
@@ -671,7 +846,7 @@ def barrido(caso: int, var: str, xs: np.ndarray, base: dict) -> pd.DataFrame:
 
 
 def firma_estado() -> str:
-    keys = [k for k in DEFAULTS if k not in ("show_vals", "show_conv", "model_id")]
+    keys = [k for k in DEFAULTS if k not in ("show_vals", "show_flows", "show_conv", "model_id")]
     return json.dumps({k: st.session_state[k] for k in keys}, default=str, sort_keys=True)
 
 
@@ -974,6 +1149,7 @@ with st.sidebar:
         st.caption("Cada punto es una simulación BioSTEAM (varios segundos). Se cachean.")
     with st.expander("⚙️ Opciones"):
         st.toggle("Valores simulados sobre el diagrama", key="show_vals")
+        st.toggle("Caudal en cada corriente", key="show_flows")
         st.toggle("Conversión en eje secundario", key="show_conv")
     with st.expander("🤖 Gemini"):
         st.text_input("API key (respaldo local)", type="password", key="api_key_sidebar",
@@ -1070,12 +1246,14 @@ with t_pfd:
             st.warning(err)
             continue
         try:
-            st.plotly_chart(fig_pfd(parsear_pfd(data), f"PFD · {CASE_NAMES[c]}", c, RES[c],
-                                    st.session_state["show_vals"]), width="stretch", key=f"pfd_{c}")
+            svg, W, H = svg_pfd(parsear_pfd(data), c, RES[c], st.session_state["show_vals"],
+                                st.session_state["show_flows"])
+            st.iframe(f'<div style="overflow-x:auto">{svg}</div>', width="stretch", height=int(H * 0.92) + 30)
+            st.download_button(f"⬇ Diagrama Caso {c} (SVG)", svg.encode("utf-8"), f"pfd_caso_{c}.svg",
+                               "image/svg+xml", key=f"dl_pfd_{c}")
         except Exception as e:  # noqa: BLE001
             st.error(f"No se pudo dibujar el diagrama del Caso {c}: {e}")
-    st.caption("Flechas cian = alimentaciones · magenta = salidas · ámbar punteado = reciclos. Pasa el cursor "
-               "sobre un equipo para ver T, P, flujo y conversión. Estructura tomada de los JSON de Lucidchart "
+    st.caption("Cian = alimentaciones · magenta = salidas · ámbar = reciclos. Pasa el cursor sobre un equipo para ver T, P y flujo. Estructura tomada de los JSON de Lucidchart "
                "(se actualiza si subes otra versión en 🌊 Flujos y Corrientes); la disposición es automática "
                "porque el JSON no trae coordenadas.")
 
